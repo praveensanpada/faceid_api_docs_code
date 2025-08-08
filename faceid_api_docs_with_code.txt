@@ -1,0 +1,443 @@
+"""
+Single-file, production-style Face Recognition API (FastAPI + InsightFace)
+
+Run (Linux/macOS):
+  python3 -m venv venv && source venv/bin/activate
+  pip install --upgrade pip
+  pip install fastapi==0.115.0 uvicorn==0.30.6 pydantic==2.8.2 pydantic-settings==2.4.0 \
+              motor==3.6.0 python-multipart==0.0.9 Pillow==10.4.0 numpy==1.26.4 \
+              insightface==0.7.3 onnxruntime==1.18.1 opencv-python-headless==4.10.0.84 loguru==0.7.2
+
+  # Start MongoDB locally (default URI: mongodb://localhost:27017)
+  # Create .env (optional) next to this file:
+  #   MONGO_URI=mongodb://localhost:27017
+  #   MONGO_DB=faceid
+  #   IMAGE_STORE=./data/images
+  #   SIMILARITY_THRESHOLD=0.35
+  #   INSIGHTFACE_PACK=buffalo_l
+  #   DETECT_SIZE=640
+
+  uvicorn fastapi_faceid_single_file:app --host 0.0.0.0 --port 8000 --reload
+
+OpenAPI docs:
+  http://localhost:8000/docs
+"""
+from __future__ import annotations
+import os
+import uuid
+from io import BytesIO
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+from loguru import logger
+
+from fastapi import FastAPI, APIRouter, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from motor.motor_asyncio import AsyncIOMotorClient
+import cv2  # type: ignore
+from insightface.app import FaceAnalysis  # type: ignore
+
+# =====================
+# Config (Settings)
+# =====================
+class Settings(BaseSettings):
+    mongo_uri: str = Field(default="mongodb://localhost:27017", alias="MONGO_URI")
+    mongo_db: str = Field(default="faceid", alias="MONGO_DB")
+    image_store: str = Field(default="./data/images", alias="IMAGE_STORE")
+    embedding_dim: int = Field(default=512, alias="EMBEDDING_DIM")
+    similarity_threshold: float = Field(default=0.35, alias="SIMILARITY_THRESHOLD")
+    insightface_pack: str = Field(default="buffalo_l", alias="INSIGHTFACE_PACK")
+    detect_size: int = Field(default=640, alias="DETECT_SIZE")
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+settings = Settings()
+
+# Ensure image store exists early
+os.makedirs(settings.image_store, exist_ok=True)
+
+# =====================
+# DB (Mongo, motor)
+# =====================
+_mongo_client: Optional[AsyncIOMotorClient] = None
+
+def get_client() -> AsyncIOMotorClient:
+    global _mongo_client
+    if _mongo_client is None:
+        _mongo_client = AsyncIOMotorClient(settings.mongo_uri)
+        logger.info("Connected Mongo @ {}", settings.mongo_uri)
+    return _mongo_client
+
+
+def get_db():
+    return get_client()[settings.mongo_db]
+
+
+# =====================
+# Schemas (Pydantic)
+# =====================
+class APIModel(BaseModel):
+    model_config = dict(populate_by_name=True, from_attributes=True)
+
+
+class PersonCreate(APIModel):
+    name: str
+    external_id: Optional[str] = None
+
+
+class PersonOut(APIModel):
+    id: str = Field(alias="id")
+    name: str
+    external_id: Optional[str] = None
+    image_count: int
+    embedding_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class PersonDetail(PersonOut):
+    images: list
+
+
+class RecognizedFace(BaseModel):
+    bbox: List[int]
+    person_id: Optional[str] = None
+    person_name: Optional[str] = None
+    similarity: float
+
+
+class RecognizeResponse(BaseModel):
+    faces: List[RecognizedFace]
+
+
+# =====================
+# Utils (image save)
+# =====================
+class ImageUtils:
+    @staticmethod
+    def save_image_bytes(base_dir: str, person_id: str, file_bytes: bytes, ext: str = ".jpg") -> str:
+        person_dir = os.path.join(base_dir, person_id)
+        os.makedirs(person_dir, exist_ok=True)
+        img = Image.open(BytesIO(file_bytes)).convert("RGB")
+        filename = f"{uuid.uuid4().hex}{ext.lower()}"
+        out_path = os.path.join(person_dir, filename)
+        img.save(out_path, format="JPEG", quality=90, optimize=True)
+        return out_path
+
+
+# =====================
+# Face Service (InsightFace)
+# =====================
+class FaceService:
+    _app: Optional[FaceAnalysis] = None
+
+    def __init__(self, ctx_id: int = -1) -> None:
+        if FaceService._app is None:
+            logger.info("Loading InsightFace pack={} (ctx_id={})", settings.insightface_pack, ctx_id)
+            app = FaceAnalysis(name=settings.insightface_pack, allowed_modules=["detection", "recognition"])
+            app.prepare(ctx_id=ctx_id, det_size=(settings.detect_size, settings.detect_size))
+            FaceService._app = app
+        self.app = FaceService._app
+
+    @staticmethod
+    def bytes_to_bgr(file_bytes: bytes) -> np.ndarray:
+        arr = np.frombuffer(file_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        return img
+
+    def extract_faces(self, bgr_img: np.ndarray):
+        return self.app.get(bgr_img)
+
+    def best_face(self, faces) -> Optional[Any]:
+        if not faces:
+            return None
+        faces_sorted = sorted(
+            faces,
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+            reverse=True,
+        )
+        return faces_sorted[0]
+
+    def embedding_from_bytes(self, file_bytes: bytes) -> Tuple[Optional[List[float]], Optional[List[int]]]:
+        img = self.bytes_to_bgr(file_bytes)
+        faces = self.extract_faces(img)
+        if len(faces) == 0:
+            return None, None
+        face = self.best_face(faces)
+        emb = face.normed_embedding.astype(np.float32).tolist()
+        bbox = face.bbox.astype(int).tolist()
+        return emb, bbox
+
+    @staticmethod
+    def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        return float(np.dot(a, b))
+
+    def find_best_match(self, query_emb: List[float], gallery: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], float]:
+        q = np.array(query_emb, dtype=np.float32)
+        best, best_sim = None, -1.0
+        for g in gallery:
+            sim = self.cosine_similarity(q, np.array(g["vector"], dtype=np.float32))
+            if sim > best_sim:
+                best, best_sim = g, sim
+        return best, best_sim
+
+
+# =====================
+# Storage Service (Mongo)
+# =====================
+class StorageService:
+    def __init__(self) -> None:
+        self._db = get_db()
+        self._col = self._db["persons"]
+
+    async def create_person(self, name: str, external_id: Optional[str]) -> str:
+        now = datetime.utcnow()
+        doc = {
+            "name": name,
+            "external_id": external_id,
+            "images": [],
+            "embeddings": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+        res = await self._col.insert_one(doc)
+        return str(res.inserted_id)
+
+    async def get_person(self, person_id: str) -> Optional[Dict[str, Any]]:
+        from bson import ObjectId  # lazy import
+        return await self._col.find_one({"_id": ObjectId(person_id)})
+
+    async def list_persons(self) -> List[Dict[str, Any]]:
+        cursor = self._col.find({}, {"embeddings": 0})
+        return [doc async for doc in cursor]
+
+    async def delete_person(self, person_id: str) -> bool:
+        from bson import ObjectId
+        res = await self._col.delete_one({"_id": ObjectId(person_id)})
+        return res.deleted_count == 1
+
+    async def add_image_and_embedding(self, person_id: str, path: str, embedding: List[float]) -> None:
+        from bson import ObjectId
+        now = datetime.utcnow()
+        await self._col.update_one(
+            {"_id": ObjectId(person_id)},
+            {
+                "$push": {
+                    "images": {"path": path, "added_at": now},
+                    "embeddings": {"vector": embedding, "source": path, "added_at": now},
+                },
+                "$set": {"updated_at": now},
+            },
+        )
+
+    async def all_embeddings(self) -> List[Dict[str, Any]]:
+        cursor = self._col.aggregate(
+            [
+                {"$unwind": "$embeddings"},
+                {
+                    "$project": {
+                        "person_id": {"$toString": "$_id"},
+                        "name": 1,
+                        "vector": "$embeddings.vector",
+                    }
+                },
+            ]
+        )
+        return [doc async for doc in cursor]
+
+
+# =====================
+# Controllers (business logic)
+# =====================
+class PersonController:
+    def __init__(self) -> None:
+        self.storage = StorageService()
+        self.face = FaceService()
+
+    async def create(self, name: str, external_id: Optional[str]) -> str:
+        return await self.storage.create_person(name, external_id)
+
+    async def upload_images(self, person_id: str, files: List[UploadFile]) -> None:
+        for f in files:
+            content = await f.read()
+            emb, _ = self.face.embedding_from_bytes(content)
+            if emb is None:
+                raise HTTPException(status_code=400, detail=f"No face detected in file {f.filename}")
+            path = ImageUtils.save_image_bytes(settings.image_store, person_id, content, ext=".jpg")
+            await self.storage.add_image_and_embedding(person_id, path, emb)
+
+    async def list_persons(self) -> List[Dict[str, Any]]:
+        docs = await self.storage.list_persons()
+        out: List[Dict[str, Any]] = []
+        for d in docs:
+            out.append(
+                {
+                    "id": str(d["_id"]),
+                    "name": d["name"],
+                    "external_id": d.get("external_id"),
+                    "image_count": len(d.get("images", [])),
+                    "embedding_count": len(d.get("embeddings", [])),
+                    "created_at": d["created_at"],
+                    "updated_at": d["updated_at"],
+                }
+            )
+        return out
+
+    async def detail(self, person_id: str) -> Dict[str, Any]:
+        d = await self.storage.get_person(person_id)
+        if not d:
+            raise HTTPException(status_code=404, detail="Person not found")
+        return {
+            "id": str(d["_id"]),
+            "name": d["name"],
+            "external_id": d.get("external_id"),
+            "images": d.get("images", []),
+            "image_count": len(d.get("images", [])),
+            "embedding_count": len(d.get("embeddings", [])),
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+        }
+
+    async def delete(self, person_id: str) -> bool:
+        return await self.storage.delete_person(person_id)
+
+
+class RecognitionController:
+    def __init__(self) -> None:
+        self.storage = StorageService()
+        self.face = FaceService()
+
+    async def recognize(self, file: UploadFile) -> List[Dict[str, Any]]:
+        content = await file.read()
+        img = self.face.bytes_to_bgr(content)
+        faces = self.face.extract_faces(img)
+        if not faces:
+            return []
+
+        gallery = await self.storage.all_embeddings()
+        results: List[Dict[str, Any]] = []
+        for f in faces:
+            emb = f.normed_embedding.tolist()
+            best, sim = self.face.find_best_match(emb, gallery) if gallery else (None, -1.0)
+            matched = (best is not None) and (sim >= settings.similarity_threshold)
+            results.append(
+                {
+                    "bbox": f.bbox.astype(int).tolist(),
+                    "person_id": best["person_id"] if matched else None,
+                    "person_name": best["name"] if matched else None,
+                    "similarity": float(sim),
+                }
+            )
+        return results
+
+    async def verify(self, person_id: str, file: UploadFile) -> Dict[str, Any]:
+        content = await file.read()
+        emb, bbox = self.face.embedding_from_bytes(content)
+        if emb is None:
+            raise HTTPException(status_code=400, detail="No face detected.")
+
+        person = await self.storage.get_person(person_id)
+        if not person:
+            raise HTTPException(status_code=404, detail="Person not found")
+
+        gallery = [
+            {"person_id": str(person["_id"]), "name": person["name"], "vector": e["vector"]}
+            for e in person.get("embeddings", [])
+        ]
+        best, sim = self.face.find_best_match(emb, gallery) if gallery else (None, -1.0)
+        matched = (best is not None) and (sim >= settings.similarity_threshold)
+        return {
+            "bbox": bbox,
+            "verified": matched,
+            "similarity": float(sim),
+            "threshold": settings.similarity_threshold,
+            "person_id": str(person["_id"]),
+            "person_name": person["name"],
+        }
+
+
+# =====================
+# Routers (HTTP layer)
+# =====================
+person_router = APIRouter(prefix="/persons", tags=["Persons"])
+_person_controller = PersonController()
+
+
+@person_router.post("/", response_model=dict)
+async def create_person(payload: PersonCreate):
+    person_id = await _person_controller.create(payload.name, payload.external_id)
+    return {"id": person_id}
+
+
+@person_router.post("/{person_id}/images")
+async def upload_person_images(person_id: str, files: List[UploadFile] = File(...)):
+    await _person_controller.upload_images(person_id, files)
+    return {"ok": True}
+
+
+@person_router.get("/", response_model=List[PersonOut])
+async def list_persons():
+    return await _person_controller.list_persons()
+
+
+@person_router.get("/{person_id}", response_model=PersonDetail)
+async def get_person(person_id: str):
+    return await _person_controller.detail(person_id)
+
+
+@person_router.delete("/{person_id}", response_model=dict)
+async def delete_person(person_id: str):
+    ok = await _person_controller.delete(person_id)
+    return {"deleted": ok}
+
+
+face_router = APIRouter(prefix="/face", tags=["Face"])
+_recognition_controller = RecognitionController()
+
+
+@face_router.post("/recognize", response_model=RecognizeResponse)
+async def recognize_face(file: UploadFile = File(...)):
+    faces = await _recognition_controller.recognize(file)
+    return {"faces": faces}
+
+
+@face_router.post("/verify", response_model=dict)
+async def verify_face(person_id: str, file: UploadFile = File(...)):
+    result = await _recognition_controller.verify(person_id, file)
+    return result
+
+
+# =====================
+# FastAPI App
+# =====================
+app = FastAPI(title="FaceID API (single-file)", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(person_router)
+app.include_router(face_router)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+# ===== Tips =====
+# Accuracy tips:
+# - Enroll 3–5 diverse images per person (frontal + slight angles, varying lighting).
+# - Start with threshold 0.35–0.45 (higher => stricter, fewer false positives).
+# - For speed at scale, cache embeddings in memory or add FAISS ANN.
+# - GPU: pip install onnxruntime-gpu and change FaceService(ctx_id=0).
